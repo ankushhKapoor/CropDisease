@@ -7,6 +7,8 @@ wheels/
 *.egg-info
 
 hf_cache/
+checkpoints/
+runs
 
 # Virtual environments
 .venv
