@@ -1,7 +1,7 @@
 """
 model.py
 
-Multi-head crop disease classification model for PlantVillage.
+Multi-head crop disease/condition classification model.
 
 Architecture:
     Pretrained CNN backbone (default: EfficientNet-B0)
@@ -11,15 +11,25 @@ Architecture:
       ------+------
       |            |
   health head   disease head
-  (2 classes)   (38 classes)
+  (2 classes)   (N classes, set dynamically per dataset)
 
 Backbone is a config parameter so switching to a different EfficientNet
 variant (e.g. efficientnet_v2_s) later only requires changing BACKBONE_NAME
 or passing a different backbone_name argument, no other code changes needed.
 
+NUM_DISEASE_CLASSES below is just a fallback default for standalone testing
+(`python model.py`). In practice train.py always overrides this with
+len(dataset.disease_to_idx), since the actual class count depends on which
+dataset is active:
+    - dataset.py (OLID, priority disease model): 11 classes
+      (bitter_gourd: DM, healthy, JAS, K, K_Mg, LS, N_K -- 7 classes
+       cucumber: healthy, K, N, N_K -- 4 classes)
+    - dataset_freshrotten.py (fresh/rotten, secondary): 6 classes
+      (fresh/rotten x bellpepper/bitter_gourd/cucumber)
+
 Designed for 6GB VRAM: EfficientNet-B0 is the default since it comfortably
 fits larger batch sizes at 224x224 on limited memory. Mixed precision
-(torch.cuda.amp) is recommended during training to save memory further.
+(torch.amp) is used during training via train.py to save memory further.
 """
 
 import torch
@@ -31,10 +41,11 @@ import torchvision.models as models
 # the larger model, no other code needs to change.
 BACKBONE_NAME = "efficientnet_b0"
 
-# Number of output classes for each head. Update NUM_DISEASE_CLASSES if your
-# dataset split ends up with a different class count than 38.
+# Number of output classes for each head. NUM_DISEASE_CLASSES here is only
+# a fallback for standalone testing -- train.py always passes the real,
+# dataset-derived count.
 NUM_HEALTH_CLASSES = 2
-NUM_DISEASE_CLASSES = 38
+NUM_DISEASE_CLASSES = 11
 NUM_SEVERITY_CLASSES = 2  # placeholder: "none" and "unknown" for now
 
 
@@ -73,9 +84,11 @@ class CropDiseaseModel(nn.Module):
         """
         backbone_name: "efficientnet_b0" or "efficientnet_v2_s"
         pretrained: whether to load ImageNet pretrained weights
+        num_disease_classes: set this to len(dataset.disease_to_idx) at
+                              construction time, don't rely on the default
         include_severity_head: set True once you have real severity labels
                                 to train against. Kept off by default since
-                                current severity labels are placeholders.
+                                neither active dataset has severity labels.
         """
         super().__init__()
 
@@ -115,7 +128,7 @@ def compute_multi_task_loss(outputs, batch, health_weight=1.0, disease_weight=1.
     Combine losses from each active head into a single scalar loss.
 
     outputs: dict returned by CropDiseaseModel.forward
-    batch: dict returned by PlantVillageDataset.__getitem__ (collated by DataLoader),
+    batch: dict returned by the active dataset's __getitem__ (collated by DataLoader),
            expected to contain 'health_label' and 'disease_label' tensors,
            and 'severity_label' if severity_weight > 0
     """
