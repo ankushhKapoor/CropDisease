@@ -9,6 +9,7 @@ wheels/
 hf_cache/
 checkpoints/
 runs
+data/
 
 # Virtual environments
 .venv
