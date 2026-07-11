@@ -1,3 +1,23 @@
+"""
+transforms.py
+
+Source images from OLID I are native 3024x3024, ~1.5MB each. torchvision's
+Resize/RandomResizedCrop handle any input size fine (they downsample via
+PIL internally), so no special handling is strictly required -- but
+decoding + resizing a 3024x3024 JPEG on every __getitem__ call, every
+epoch, is real CPU work multiplied by however many epochs you run.
+
+If data loading becomes the bottleneck (check: GPU utilization sitting low
+while CPU workers are maxed), the fix is to pre-resize the whole folder to
+disk once (e.g. to 400x400) rather than resizing on the fly every epoch.
+That's a one-time preprocessing script, not a change here -- ask if you
+want it.
+
+IMAGE_SIZE below is what the model actually trains on (224 is standard for
+EfficientNet-B0). This is unrelated to the 3024x3024 source size; every
+image gets downsized to IMAGE_SIZE regardless of its original resolution.
+"""
+
 from torchvision import transforms
 
 
@@ -9,6 +29,7 @@ def build_transforms(image_size):
     train_tf = transforms.Compose([
         transforms.RandomResizedCrop(image_size, scale=(0.8, 1.0)),
         transforms.RandomHorizontalFlip(),
+        transforms.RandomVerticalFlip(),
         transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2),
         transforms.ToTensor(),
         transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
