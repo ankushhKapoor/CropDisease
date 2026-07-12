@@ -25,7 +25,7 @@ tends to reduce variance and catch cases where one architecture's specific
 biases lead it astray -- particularly useful here given how small OLID is.
 
 NUM_DISEASE_CLASSES below is just a fallback default for standalone testing
-(`python model.py`). In practice train.py always overrides this with
+(`uv run model.py`). In practice train.py always overrides this with
 len(dataset.disease_to_idx), since the actual class count depends on which
 dataset is active:
     - dataset.py (OLID, priority disease model): 11 classes
@@ -33,11 +33,25 @@ dataset is active:
        cucumber: healthy, K, N, N_K -- 4 classes)
     - dataset_freshrotten.py (fresh/rotten, secondary): 6 classes
       (fresh/rotten x bellpepper/bitter_gourd/cucumber)
+    - dataset_mendeley.py (pretraining source): 6 crops x their own
+      condition sets
 
 Designed for 6GB VRAM: EfficientNet-B0 is the default since it comfortably
 fits larger batch sizes at 224x224 on limited memory. Mixed precision
 (torch.amp) is used during training via train.py to save memory further.
 resnet50 and convnext_tiny are heavier; drop batch_size if you hit OOM.
+
+CLASS WEIGHTING: OLID (and to a lesser extent Mendeley) has real class
+imbalance -- each crop has one "healthy" folder but several disease/pest/
+deficiency folders, so healthy images are a minority of the training set.
+Plain cross-entropy then learns to favor predicting *some* disease over
+healthy, since that's the statistically safer bet during training. This
+showed up concretely: a model fine-tuned on OLID flagged every genuinely
+healthy test photo as diseased. compute_multi_task_loss now accepts
+health_class_weights / disease_class_weights (per-class inverse-frequency
+tensors, see train.py's compute_class_weights) to directly counter this --
+passing None for either just falls back to unweighted cross-entropy, so
+nothing breaks for datasets/runs that don't need it.
 """
 
 import torch
@@ -163,6 +177,7 @@ def compute_consistency_loss(disease_logits, health_logits, healthy_disease_idx)
 def compute_multi_task_loss(
     outputs, batch, health_weight=1.0, disease_weight=1.0, severity_weight=0.0,
     consistency_weight=0.0, healthy_disease_idx=None,
+    health_class_weights=None, disease_class_weights=None,
 ):
     """
     Combine losses from each active head into a single scalar loss.
@@ -173,11 +188,16 @@ def compute_multi_task_loss(
            and 'severity_label' if severity_weight > 0
     consistency_weight: if > 0, adds compute_consistency_loss to the total.
                          Requires healthy_disease_idx to be set.
+    health_class_weights: optional 1D tensor of per-class weights (length
+                          num_health_classes), same device as logits. See
+                          train.py's compute_class_weights.
+    disease_class_weights: same, length num_disease_classes.
     """
-    criterion = nn.CrossEntropyLoss()
+    health_criterion = nn.CrossEntropyLoss(weight=health_class_weights)
+    disease_criterion = nn.CrossEntropyLoss(weight=disease_class_weights)
 
-    health_loss = criterion(outputs["health_logits"], batch["health_label"])
-    disease_loss = criterion(outputs["disease_logits"], batch["disease_label"])
+    health_loss = health_criterion(outputs["health_logits"], batch["health_label"])
+    disease_loss = disease_criterion(outputs["disease_logits"], batch["disease_label"])
 
     total_loss = health_weight * health_loss + disease_weight * disease_loss
 
@@ -187,7 +207,8 @@ def compute_multi_task_loss(
     }
 
     if severity_weight > 0 and "severity_logits" in outputs:
-        severity_loss = criterion(outputs["severity_logits"], batch["severity_label"])
+        severity_criterion = nn.CrossEntropyLoss()
+        severity_loss = severity_criterion(outputs["severity_logits"], batch["severity_label"])
         total_loss = total_loss + severity_weight * severity_loss
         loss_breakdown["severity_loss"] = severity_loss.item()
 

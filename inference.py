@@ -11,14 +11,22 @@ don't need to be specified manually.
 
 Class mapping (disease_to_idx) is derived dynamically the same way train.py
 does it -- by instantiating the train split of the dataset with the same
-crop_filter used during training, so the index-to-class mapping always
-matches what the checkpoints were trained on. This requires the local
-OLID data folder to be present, same as training.
+crop_filter (and root, now that it's wired through -- see DATASET_ROOTS)
+used during training, so the index-to-class mapping always matches what
+the checkpoints were trained on. This requires the local data folder for
+whichever --dataset you pass to be present, same as training.
+
+Note: "mendeley" is included here for completeness (e.g. sanity-checking a
+mendeley-trained checkpoint directly) but it's meant as a pretraining
+source, not a deployment target -- the checkpoint you actually want to run
+on real photos is the one from --dataset disease, optionally initialized
+from a mendeley backbone via train.py's --init_backbone_from.
 
 Usage:
     uv run inference.py --input path/to/leaf.jpg
     uv run inference.py --input path/to/folder --topk 3
     uv run inference.py --input leaf.jpg --checkpoint checkpoints/disease/efficientnet_b0/best.pt checkpoints/disease/resnet50/best.pt
+    uv run inference.py --input leaf.jpg --dataset disease --backbone efficientnet_b0 --frozen
 """
 
 import argparse
@@ -37,11 +45,23 @@ from transforms import get_inference_transform
 DATASET_MODULES = {
     "disease": "dataset",
     "freshrotten": "dataset_freshrotten",
+    "mendeley": "dataset_mendeley",
 }
 
 CROP_FILTERS = {
     "disease": getattr(config, "CROP_FILTER", None),
     "freshrotten": getattr(config, "FRESHROTTEN_CROP_FILTER", None),
+    "mendeley": getattr(config, "MENDELEY_CROP_FILTER", None),
+}
+
+# Mirrors train.py's DATASET_ROOTS: wires config's *_DATA_ROOT values through
+# so the class mapping is built from the same folder training actually used,
+# instead of silently falling back to each dataset module's own DEFAULT_ROOT.
+# freshrotten manages its own root via kagglehub / local_root / output_dir
+# and is intentionally left out here.
+DATASET_ROOTS = {
+    "disease": getattr(config, "DISEASE_DATA_ROOT", None),
+    "mendeley": getattr(config, "MENDELEY_DATA_ROOT", None),
 }
 
 VALID_EXTENSIONS = (".jpg", ".jpeg", ".png", ".JPG", ".JPEG", ".PNG")
@@ -65,9 +85,13 @@ def build_class_mapping(dataset_name, crop_filter, image_size):
     dataset_module = importlib.import_module(DATASET_MODULES[dataset_name])
     PlantVillageDataset = dataset_module.PlantVillageDataset
 
-    train_ds = PlantVillageDataset(
-        split="train", transform=None, image_size=image_size, crop_filter=crop_filter,
-    )
+    kwargs = dict(split="train", transform=None, image_size=image_size, crop_filter=crop_filter)
+
+    root = DATASET_ROOTS.get(dataset_name)
+    if root is not None:
+        kwargs["root"] = root
+
+    train_ds = PlantVillageDataset(**kwargs)
     idx_to_disease = {idx: name for name, idx in train_ds.disease_to_idx.items()}
     return idx_to_disease
 
@@ -137,9 +161,13 @@ def main():
     parser.add_argument("--dataset", type=str, choices=list(DATASET_MODULES.keys()), default="disease")
     parser.add_argument("--checkpoint", type=str, nargs="+", default=None,
                          help="one or more checkpoint paths, space separated, ensembled by averaging "
-                              "softmax outputs. Defaults to checkpoints/<dataset>/<backbone>/best.pt")
+                              "softmax outputs. Defaults to checkpoints/<dataset>/<backbone>[_frozen]/best.pt")
     parser.add_argument("--backbone", type=str, default=config.BACKBONE,
                          help="only used to build the default checkpoint path when --checkpoint is not given")
+    parser.add_argument("--frozen", action="store_true",
+                         help="look up checkpoints/<dataset>/<backbone>_frozen/best.pt instead, "
+                              "matching train.py's --freeze_backbone run naming. Only affects the "
+                              "default checkpoint path, ignored if --checkpoint is given explicitly.")
     parser.add_argument("--image_size", type=int, default=config.IMAGE_SIZE)
     parser.add_argument("--topk", type=int, default=1,
                          help="number of top disease predictions to show per image")
@@ -147,9 +175,12 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    checkpoint_paths = args.checkpoint or [
-        str(config.CHECKPOINT_DIR / args.dataset / args.backbone / "best.pt")
-    ]
+    if args.checkpoint:
+        checkpoint_paths = args.checkpoint
+    else:
+        run_name = args.backbone + ("_frozen" if args.frozen else "")
+        checkpoint_paths = [str(config.CHECKPOINT_DIR / args.dataset / run_name / "best.pt")]
+
     for path in checkpoint_paths:
         if not Path(path).exists():
             raise FileNotFoundError(f"checkpoint not found: {path}")
