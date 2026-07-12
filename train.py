@@ -167,6 +167,10 @@ def main():
     parser.add_argument("--batch_size", type=int, default=config.BATCH_SIZE)
     parser.add_argument("--epochs", type=int, default=config.EPOCHS)
     parser.add_argument("--lr", type=float, default=config.LR)
+    parser.add_argument("--backbone_lr_mult", type=float, default=getattr(config, "BACKBONE_LR_MULT", 1.0),
+                         help="pretrained backbone trains at lr * this value, heads train at full lr")
+    parser.add_argument("--warmup_epochs", type=int, default=getattr(config, "WARMUP_EPOCHS", 0),
+                         help="epochs of linear LR warmup before the cosine schedule starts")
     parser.add_argument("--weight_decay", type=float, default=config.WEIGHT_DECAY)
     parser.add_argument("--num_workers", type=int, default=config.NUM_WORKERS)
     parser.add_argument("--health_weight", type=float, default=config.HEALTH_WEIGHT)
@@ -176,7 +180,9 @@ def main():
     parser.add_argument("--no_amp", action="store_true", default=not config.USE_AMP)
     parser.add_argument("--resume", type=str, default=config.RESUME_FROM)
     parser.add_argument("--log_dir", type=str, default=None,
-                         help="defaults to runs/<dataset> if not set")
+                         help="defaults to runs/<dataset>/<backbone> if not set")
+    parser.add_argument("--clear_logs", action="store_true",
+                         help="delete existing TensorBoard logs for this dataset+backbone before starting")
     parser.add_argument("--val_fraction", type=float, default=0.1,
                          help="fraction of the train split carved out as validation, held-out test split is never touched until training finishes")
     parser.add_argument("--seed", type=int, default=42)
@@ -197,8 +203,12 @@ def main():
 
     print(f"dataset: {args.dataset} ({DATASET_MODULES[args.dataset]}.py), crop_filter: {crop_filter}")
 
-    log_dir = args.log_dir or str(config.PROJECT_ROOT / "runs" / args.dataset)
+    log_dir = args.log_dir or str(config.PROJECT_ROOT / "runs" / args.dataset / args.backbone)
     checkpoint_dir = config.CHECKPOINT_DIR / args.dataset / args.backbone
+
+    if args.clear_logs:
+        import shutil
+        shutil.rmtree(log_dir, ignore_errors=True)
 
     train_tf, eval_tf = build_transforms(args.image_size)
 
@@ -260,10 +270,30 @@ def main():
     )
     model.to(device)
 
+    head_params = list(model.health_head.parameters()) + list(model.disease_head.parameters())
+    if model.severity_head is not None:
+        head_params += list(model.severity_head.parameters())
+
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=args.lr, weight_decay=args.weight_decay,
+        [
+            {"params": model.backbone.parameters(), "lr": args.lr * args.backbone_lr_mult},
+            {"params": head_params, "lr": args.lr},
+        ],
+        weight_decay=args.weight_decay,
     )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+
+    if args.warmup_epochs > 0:
+        warmup = torch.optim.lr_scheduler.LinearLR(
+            optimizer, start_factor=0.1, total_iters=args.warmup_epochs,
+        )
+        cosine = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(args.epochs - args.warmup_epochs, 1),
+        )
+        scheduler = torch.optim.lr_scheduler.SequentialLR(
+            optimizer, schedulers=[warmup, cosine], milestones=[args.warmup_epochs],
+        )
+    else:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
 
     use_amp = (not args.no_amp) and device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if use_amp else None
@@ -335,7 +365,8 @@ def main():
             writer.add_scalar("disease_recall/val", val_metrics["disease_recall"], epoch)
             writer.add_scalar("disease_f1/val", val_metrics["disease_f1"], epoch)
 
-        writer.add_scalar("lr", scheduler.get_last_lr()[0], epoch)
+        writer.add_scalar("lr/backbone", scheduler.get_last_lr()[0], epoch)
+        writer.add_scalar("lr/head", scheduler.get_last_lr()[1], epoch)
         writer.flush()
 
         save_checkpoint(model, optimizer, epoch, best_metric, checkpoint_dir / "last.pt",
