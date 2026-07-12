@@ -176,7 +176,7 @@ def main():
     parser.add_argument("--no_amp", action="store_true", default=not config.USE_AMP)
     parser.add_argument("--resume", type=str, default=config.RESUME_FROM)
     parser.add_argument("--log_dir", type=str, default=None,
-                         help="defaults to runs/<dataset> if not set")
+                         help="defaults to runs/<dataset>/<backbone> if not set")
     parser.add_argument("--val_fraction", type=float, default=0.1,
                          help="fraction of the train split carved out as validation, held-out test split is never touched until training finishes")
     parser.add_argument("--seed", type=int, default=42)
@@ -197,7 +197,7 @@ def main():
 
     print(f"dataset: {args.dataset} ({DATASET_MODULES[args.dataset]}.py), crop_filter: {crop_filter}")
 
-    log_dir = args.log_dir or str(config.PROJECT_ROOT / "runs" / args.dataset)
+    log_dir = args.log_dir or str(config.PROJECT_ROOT / "runs" / args.dataset / args.backbone)
     checkpoint_dir = config.CHECKPOINT_DIR / args.dataset / args.backbone
 
     train_tf, eval_tf = build_transforms(args.image_size)
