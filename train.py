@@ -134,13 +134,13 @@ def run_epoch(model, loader, optimizer, scaler, device, epoch, epochs, train=Tru
     return metrics
 
 
-def save_checkpoint(model, optimizer, epoch, best_acc, path):
+def save_checkpoint(model, optimizer, epoch, best_metric, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save({
         "epoch": epoch,
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
-        "best_acc": best_acc,
+        "best_metric": best_metric,
     }, path)
 
 
@@ -257,14 +257,14 @@ def main():
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if use_amp else None
 
     start_epoch = 0
-    best_acc = 0.0
+    best_metric = 0.0
 
     if args.resume and os.path.exists(args.resume):
         checkpoint = torch.load(args.resume, map_location=device)
         model.load_state_dict(checkpoint["model_state_dict"])
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         start_epoch = checkpoint["epoch"] + 1
-        best_acc = checkpoint["best_acc"]
+        best_metric = checkpoint.get("best_metric", checkpoint.get("best_acc", 0.0))
 
     writer = SummaryWriter(log_dir=log_dir)
 
@@ -324,13 +324,17 @@ def main():
         writer.add_scalar("lr", scheduler.get_last_lr()[0], epoch)
         writer.flush()
 
-        save_checkpoint(model, optimizer, epoch, best_acc, checkpoint_dir / "last.pt")
-        save_checkpoint(model, optimizer, epoch, best_acc, checkpoint_dir / f"epoch_{epoch+1}.pt")
+        save_checkpoint(model, optimizer, epoch, best_metric, checkpoint_dir / "last.pt")
+        save_checkpoint(model, optimizer, epoch, best_metric, checkpoint_dir / f"epoch_{epoch+1}.pt")
 
-        checkpoint_acc = val_metrics["disease_acc"] if val_metrics is not None else train_metrics["disease_acc"]
-        if checkpoint_acc > best_acc:
-            best_acc = checkpoint_acc
-            save_checkpoint(model, optimizer, epoch, best_acc, checkpoint_dir / "best.pt")
+        # Checkpoint selection uses macro disease_f1 (not accuracy), since disease
+        # classes are imbalanced and f1 is the metric actually reported/cared about.
+        # ">=" so the checkpoint keeps advancing to the latest epoch on a plateau,
+        # instead of freezing on whichever epoch first hit the peak.
+        checkpoint_metric = val_metrics["disease_f1"] if val_metrics is not None else train_metrics["disease_f1"]
+        if checkpoint_metric >= best_metric:
+            best_metric = checkpoint_metric
+            save_checkpoint(model, optimizer, epoch, best_metric, checkpoint_dir / "best.pt")
 
     writer.close()
 
@@ -340,6 +344,7 @@ def main():
     if best_checkpoint_path.exists():
         checkpoint = torch.load(best_checkpoint_path, map_location=device)
         model.load_state_dict(checkpoint["model_state_dict"])
+        print(f"loaded best.pt: epoch {checkpoint['epoch']+1}, best_metric {checkpoint['best_metric']:.4f}")
 
     test_metrics = run_epoch(
         model, test_loader, optimizer, scaler, device, args.epochs - 1, args.epochs, train=False,
