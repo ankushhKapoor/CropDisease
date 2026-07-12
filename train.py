@@ -36,7 +36,8 @@ def format_seconds(seconds):
 
 
 def run_epoch(model, loader, optimizer, scaler, device, epoch, epochs, train=True,
-              health_weight=1.0, disease_weight=1.0, desc_phase=None):
+              health_weight=1.0, disease_weight=1.0, consistency_weight=0.0,
+              healthy_disease_idx=None, desc_phase=None):
     model.train() if train else model.eval()
 
     total_loss = 0.0
@@ -69,6 +70,8 @@ def run_epoch(model, loader, optimizer, scaler, device, epoch, epochs, train=Tru
                     outputs, batch,
                     health_weight=health_weight,
                     disease_weight=disease_weight,
+                    consistency_weight=consistency_weight,
+                    healthy_disease_idx=healthy_disease_idx,
                 )
 
             if train:
@@ -134,13 +137,15 @@ def run_epoch(model, loader, optimizer, scaler, device, epoch, epochs, train=Tru
     return metrics
 
 
-def save_checkpoint(model, optimizer, epoch, best_metric, path):
+def save_checkpoint(model, optimizer, epoch, best_metric, path, backbone_name, num_disease_classes):
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save({
         "epoch": epoch,
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "best_metric": best_metric,
+        "backbone": backbone_name,
+        "num_disease_classes": num_disease_classes,
     }, path)
 
 
@@ -166,6 +171,8 @@ def main():
     parser.add_argument("--num_workers", type=int, default=config.NUM_WORKERS)
     parser.add_argument("--health_weight", type=float, default=config.HEALTH_WEIGHT)
     parser.add_argument("--disease_weight", type=float, default=config.DISEASE_WEIGHT)
+    parser.add_argument("--consistency_weight", type=float, default=getattr(config, "CONSISTENCY_WEIGHT", 0.3),
+                         help="weight on the loss term that penalizes health/disease head disagreement, 0 disables it")
     parser.add_argument("--no_amp", action="store_true", default=not config.USE_AMP)
     parser.add_argument("--resume", type=str, default=config.RESUME_FROM)
     parser.add_argument("--log_dir", type=str, default=None,
@@ -191,7 +198,7 @@ def main():
     print(f"dataset: {args.dataset} ({DATASET_MODULES[args.dataset]}.py), crop_filter: {crop_filter}")
 
     log_dir = args.log_dir or str(config.PROJECT_ROOT / "runs" / args.dataset)
-    checkpoint_dir = config.CHECKPOINT_DIR / args.dataset
+    checkpoint_dir = config.CHECKPOINT_DIR / args.dataset / args.backbone
 
     train_tf, eval_tf = build_transforms(args.image_size)
 
@@ -241,6 +248,11 @@ def main():
 
     num_disease_classes = len(full_train_ds.disease_to_idx)
 
+    healthy_disease_idx = torch.tensor(
+        [idx for name, idx in full_train_ds.disease_to_idx.items() if name.endswith("__healthy")],
+        dtype=torch.long, device=device,
+    )
+
     model = CropDiseaseModel(
         backbone_name=args.backbone,
         pretrained=True,
@@ -276,12 +288,14 @@ def main():
         train_metrics = run_epoch(
             model, train_loader, optimizer, scaler, device, epoch, args.epochs, train=True,
             health_weight=args.health_weight, disease_weight=args.disease_weight,
+            consistency_weight=args.consistency_weight, healthy_disease_idx=healthy_disease_idx,
         )
 
         if val_loader is not None:
             val_metrics = run_epoch(
                 model, val_loader, optimizer, scaler, device, epoch, args.epochs, train=False,
                 health_weight=args.health_weight, disease_weight=args.disease_weight,
+                consistency_weight=args.consistency_weight, healthy_disease_idx=healthy_disease_idx,
             )
         else:
             val_metrics = None
@@ -324,8 +338,10 @@ def main():
         writer.add_scalar("lr", scheduler.get_last_lr()[0], epoch)
         writer.flush()
 
-        save_checkpoint(model, optimizer, epoch, best_metric, checkpoint_dir / "last.pt")
-        save_checkpoint(model, optimizer, epoch, best_metric, checkpoint_dir / f"epoch_{epoch+1}.pt")
+        save_checkpoint(model, optimizer, epoch, best_metric, checkpoint_dir / "last.pt",
+                         args.backbone, num_disease_classes)
+        save_checkpoint(model, optimizer, epoch, best_metric, checkpoint_dir / f"epoch_{epoch+1}.pt",
+                         args.backbone, num_disease_classes)
 
         # Checkpoint selection uses macro disease_f1 (not accuracy), since disease
         # classes are imbalanced and f1 is the metric actually reported/cared about.
@@ -334,7 +350,8 @@ def main():
         checkpoint_metric = val_metrics["disease_f1"] if val_metrics is not None else train_metrics["disease_f1"]
         if checkpoint_metric >= best_metric:
             best_metric = checkpoint_metric
-            save_checkpoint(model, optimizer, epoch, best_metric, checkpoint_dir / "best.pt")
+            save_checkpoint(model, optimizer, epoch, best_metric, checkpoint_dir / "best.pt",
+                             args.backbone, num_disease_classes)
 
     writer.close()
 
@@ -349,6 +366,7 @@ def main():
     test_metrics = run_epoch(
         model, test_loader, optimizer, scaler, device, args.epochs - 1, args.epochs, train=False,
         health_weight=args.health_weight, disease_weight=args.disease_weight,
+        consistency_weight=args.consistency_weight, healthy_disease_idx=healthy_disease_idx,
         desc_phase="final_test",
     )
 

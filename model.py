@@ -4,7 +4,7 @@ model.py
 Multi-head crop disease/condition classification model.
 
 Architecture:
-    Pretrained CNN backbone (default: EfficientNet-B0)
+    Pretrained CNN backbone (config parameter)
             |
       shared feature vector
             |
@@ -13,9 +13,16 @@ Architecture:
   health head   disease head
   (2 classes)   (N classes, set dynamically per dataset)
 
-Backbone is a config parameter so switching to a different EfficientNet
-variant (e.g. efficientnet_v2_s) later only requires changing BACKBONE_NAME
-or passing a different backbone_name argument, no other code changes needed.
+backbone_name selects which pretrained CNN to use. Available options:
+    efficientnet_b0   - default, fits comfortably on 6GB VRAM
+    efficientnet_v2_s - larger, more capacity
+    resnet50          - different architecture family, useful for ensembling
+    convnext_tiny     - different architecture family, useful for ensembling
+
+Training several of these (different backbone_name per run, same dataset)
+and averaging their softmax outputs at inference time (see inference.py)
+tends to reduce variance and catch cases where one architecture's specific
+biases lead it astray -- particularly useful here given how small OLID is.
 
 NUM_DISEASE_CLASSES below is just a fallback default for standalone testing
 (`python model.py`). In practice train.py always overrides this with
@@ -30,16 +37,17 @@ dataset is active:
 Designed for 6GB VRAM: EfficientNet-B0 is the default since it comfortably
 fits larger batch sizes at 224x224 on limited memory. Mixed precision
 (torch.amp) is used during training via train.py to save memory further.
+resnet50 and convnext_tiny are heavier; drop batch_size if you hit OOM.
 """
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torchvision.models as models
 
 
-# Default backbone. Change to "efficientnet_v2_s" later if you want to try
-# the larger model, no other code needs to change.
 BACKBONE_NAME = "efficientnet_b0"
+BACKBONE_CHOICES = ("efficientnet_b0", "efficientnet_v2_s", "resnet50", "convnext_tiny")
 
 # Number of output classes for each head. NUM_DISEASE_CLASSES here is only
 # a fallback for standalone testing -- train.py always passes the real,
@@ -51,8 +59,8 @@ NUM_SEVERITY_CLASSES = 2  # placeholder: "none" and "unknown" for now
 
 def _build_backbone(backbone_name, pretrained=True):
     """
-    Build a torchvision EfficientNet backbone and strip its classifier head,
-    returning the backbone module and the size of its output feature vector.
+    Build a torchvision backbone and strip its classifier head, returning
+    the backbone module and the size of its output feature vector.
     """
     weights_arg = "DEFAULT" if pretrained else None
 
@@ -64,8 +72,16 @@ def _build_backbone(backbone_name, pretrained=True):
         net = models.efficientnet_v2_s(weights=weights_arg)
         feature_dim = net.classifier[1].in_features
         net.classifier = nn.Identity()
+    elif backbone_name == "resnet50":
+        net = models.resnet50(weights=weights_arg)
+        feature_dim = net.fc.in_features
+        net.fc = nn.Identity()
+    elif backbone_name == "convnext_tiny":
+        net = models.convnext_tiny(weights=weights_arg)
+        feature_dim = net.classifier[2].in_features
+        net.classifier[2] = nn.Identity()
     else:
-        raise ValueError(f"Unsupported backbone_name: {backbone_name}")
+        raise ValueError(f"Unsupported backbone_name: {backbone_name}, choose from {BACKBONE_CHOICES}")
 
     return net, feature_dim
 
@@ -82,7 +98,7 @@ class CropDiseaseModel(nn.Module):
         include_severity_head=False,
     ):
         """
-        backbone_name: "efficientnet_b0" or "efficientnet_v2_s"
+        backbone_name: one of BACKBONE_CHOICES
         pretrained: whether to load ImageNet pretrained weights
         num_disease_classes: set this to len(dataset.disease_to_idx) at
                               construction time, don't rely on the default
@@ -92,6 +108,7 @@ class CropDiseaseModel(nn.Module):
         """
         super().__init__()
 
+        self.backbone_name = backbone_name
         self.backbone, feature_dim = _build_backbone(backbone_name, pretrained)
         self.include_severity_head = include_severity_head
 
@@ -123,7 +140,30 @@ class CropDiseaseModel(nn.Module):
         return output
 
 
-def compute_multi_task_loss(outputs, batch, health_weight=1.0, disease_weight=1.0, severity_weight=0.0):
+def compute_consistency_loss(disease_logits, health_logits, healthy_disease_idx):
+    """
+    Penalizes disagreement between the two heads. The disease head implicitly
+    knows health status too (whichever disease classes are "healthy" for
+    their crop), so this compares that implied health distribution against
+    the health head's own output and pulls them together.
+
+    healthy_disease_idx: 1D long tensor of disease class indices whose class
+                          name corresponds to "healthy" (e.g. bitter_gourd__healthy,
+                          cucumber__healthy), on the same device as the logits.
+    """
+    disease_probs = F.softmax(disease_logits, dim=1)
+    healthy_mass = disease_probs.index_select(1, healthy_disease_idx).sum(dim=1)
+    healthy_mass = healthy_mass.clamp(1e-6, 1 - 1e-6)
+    implied_health_probs = torch.stack([healthy_mass, 1 - healthy_mass], dim=1)
+
+    health_probs = F.softmax(health_logits, dim=1)
+    return F.mse_loss(implied_health_probs, health_probs)
+
+
+def compute_multi_task_loss(
+    outputs, batch, health_weight=1.0, disease_weight=1.0, severity_weight=0.0,
+    consistency_weight=0.0, healthy_disease_idx=None,
+):
     """
     Combine losses from each active head into a single scalar loss.
 
@@ -131,6 +171,8 @@ def compute_multi_task_loss(outputs, batch, health_weight=1.0, disease_weight=1.
     batch: dict returned by the active dataset's __getitem__ (collated by DataLoader),
            expected to contain 'health_label' and 'disease_label' tensors,
            and 'severity_label' if severity_weight > 0
+    consistency_weight: if > 0, adds compute_consistency_loss to the total.
+                         Requires healthy_disease_idx to be set.
     """
     criterion = nn.CrossEntropyLoss()
 
@@ -149,6 +191,13 @@ def compute_multi_task_loss(outputs, batch, health_weight=1.0, disease_weight=1.
         total_loss = total_loss + severity_weight * severity_loss
         loss_breakdown["severity_loss"] = severity_loss.item()
 
+    if consistency_weight > 0 and healthy_disease_idx is not None:
+        consistency_loss = compute_consistency_loss(
+            outputs["disease_logits"], outputs["health_logits"], healthy_disease_idx,
+        )
+        total_loss = total_loss + consistency_weight * consistency_loss
+        loss_breakdown["consistency_loss"] = consistency_loss.item()
+
     return total_loss, loss_breakdown
 
 
@@ -158,7 +207,6 @@ if __name__ == "__main__":
     model = CropDiseaseModel(backbone_name="efficientnet_b0", pretrained=True)
     model.to(device)
 
-    # Sanity check with a dummy batch
     dummy_images = torch.randn(4, 3, 224, 224).to(device)
     outputs = model(dummy_images)
 

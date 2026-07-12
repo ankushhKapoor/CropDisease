@@ -1,22 +1,28 @@
 """
 inference.py
 
-Run a trained CropDiseaseModel checkpoint on one image or a folder of images.
+Run one or more trained CropDiseaseModel checkpoints on an image or folder
+of images. Pass multiple --checkpoint paths (space separated) to ensemble
+across them -- softmax outputs are averaged before taking the final
+prediction. Checkpoints can be different backbones (e.g. one
+efficientnet_b0 run and one resnet50 run trained separately); each
+checkpoint stores its own backbone name and disease class count so they
+don't need to be specified manually.
 
 Class mapping (disease_to_idx) is derived dynamically the same way train.py
 does it -- by instantiating the train split of the dataset with the same
 crop_filter used during training, so the index-to-class mapping always
-matches what the checkpoint was trained on. This does require the local
-OLID data folder to be present (same as training), since that's where the
-class folder names come from.
+matches what the checkpoints were trained on. This requires the local
+OLID data folder to be present, same as training.
 
 Usage:
     uv run inference.py --input path/to/leaf.jpg
     uv run inference.py --input path/to/folder --topk 3
-    uv run inference.py --input leaf.jpg --checkpoint checkpoints/disease/last.pt
+    uv run inference.py --input leaf.jpg --checkpoint checkpoints/disease/efficientnet_b0/best.pt checkpoints/disease/resnet50/best.pt
 """
 
 import argparse
+import importlib
 from pathlib import Path
 
 import torch
@@ -56,8 +62,6 @@ def collect_image_paths(input_path):
 
 
 def build_class_mapping(dataset_name, crop_filter, image_size):
-    import importlib
-
     dataset_module = importlib.import_module(DATASET_MODULES[dataset_name])
     PlantVillageDataset = dataset_module.PlantVillageDataset
 
@@ -68,26 +72,39 @@ def build_class_mapping(dataset_name, crop_filter, image_size):
     return idx_to_disease
 
 
-def load_model(checkpoint_path, backbone, num_disease_classes, device):
+def load_model(checkpoint_path, device, fallback_backbone, fallback_num_disease_classes):
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    backbone = checkpoint.get("backbone", fallback_backbone)
+    num_disease_classes = checkpoint.get("num_disease_classes", fallback_num_disease_classes)
+
     model = CropDiseaseModel(
         backbone_name=backbone,
         pretrained=False,
         num_disease_classes=num_disease_classes,
     )
-    checkpoint = torch.load(checkpoint_path, map_location=device)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.to(device)
     model.eval()
-    return model, checkpoint
+    return model, checkpoint, backbone
 
 
 @torch.no_grad()
-def predict(model, image_tensor, idx_to_disease, topk, device):
+def predict(models, image_tensor, idx_to_disease, topk, device):
     image_tensor = image_tensor.unsqueeze(0).to(device)
-    outputs = model(image_tensor)
 
-    health_probs = F.softmax(outputs["health_logits"], dim=1).squeeze(0).cpu()
-    disease_probs = F.softmax(outputs["disease_logits"], dim=1).squeeze(0).cpu()
+    health_probs_sum = None
+    disease_probs_sum = None
+
+    for model in models:
+        outputs = model(image_tensor)
+        health_probs = F.softmax(outputs["health_logits"], dim=1)
+        disease_probs = F.softmax(outputs["disease_logits"], dim=1)
+
+        health_probs_sum = health_probs if health_probs_sum is None else health_probs_sum + health_probs
+        disease_probs_sum = disease_probs if disease_probs_sum is None else disease_probs_sum + disease_probs
+
+    health_probs = (health_probs_sum / len(models)).squeeze(0).cpu()
+    disease_probs = (disease_probs_sum / len(models)).squeeze(0).cpu()
 
     health_idx = int(health_probs.argmax())
     health_conf = float(health_probs[health_idx])
@@ -118,9 +135,11 @@ def main():
     parser.add_argument("--input", type=str, required=True,
                          help="path to a single image or a folder of images")
     parser.add_argument("--dataset", type=str, choices=list(DATASET_MODULES.keys()), default="disease")
-    parser.add_argument("--checkpoint", type=str, default=None,
-                         help="defaults to checkpoints/<dataset>/best.pt")
-    parser.add_argument("--backbone", type=str, default=config.BACKBONE)
+    parser.add_argument("--checkpoint", type=str, nargs="+", default=None,
+                         help="one or more checkpoint paths, space separated, ensembled by averaging "
+                              "softmax outputs. Defaults to checkpoints/<dataset>/<backbone>/best.pt")
+    parser.add_argument("--backbone", type=str, default=config.BACKBONE,
+                         help="only used to build the default checkpoint path when --checkpoint is not given")
     parser.add_argument("--image_size", type=int, default=config.IMAGE_SIZE)
     parser.add_argument("--topk", type=int, default=1,
                          help="number of top disease predictions to show per image")
@@ -128,16 +147,22 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    checkpoint_path = args.checkpoint or str(config.CHECKPOINT_DIR / args.dataset / "best.pt")
-    if not Path(checkpoint_path).exists():
-        raise FileNotFoundError(f"checkpoint not found: {checkpoint_path}")
+    checkpoint_paths = args.checkpoint or [
+        str(config.CHECKPOINT_DIR / args.dataset / args.backbone / "best.pt")
+    ]
+    for path in checkpoint_paths:
+        if not Path(path).exists():
+            raise FileNotFoundError(f"checkpoint not found: {path}")
 
     crop_filter = CROP_FILTERS[args.dataset]
     idx_to_disease = build_class_mapping(args.dataset, crop_filter, args.image_size)
     num_disease_classes = len(idx_to_disease)
 
-    model, checkpoint = load_model(checkpoint_path, args.backbone, num_disease_classes, device)
-    print(f"loaded checkpoint: {checkpoint_path} (epoch {checkpoint['epoch']+1})")
+    models = []
+    for path in checkpoint_paths:
+        model, checkpoint, backbone = load_model(path, device, args.backbone, num_disease_classes)
+        models.append(model)
+        print(f"loaded checkpoint: {path} (backbone {backbone}, epoch {checkpoint['epoch']+1})")
 
     transform = get_inference_transform(args.image_size)
     image_paths = collect_image_paths(args.input)
@@ -146,7 +171,7 @@ def main():
         img = Image.open(image_path).convert("RGB")
         image_tensor = transform(img)
 
-        result = predict(model, image_tensor, idx_to_disease, args.topk, device)
+        result = predict(models, image_tensor, idx_to_disease, args.topk, device)
 
         disease_str = ", ".join(
             f"{name} ({conf:.3f})" for name, conf in result["disease_predictions"]
